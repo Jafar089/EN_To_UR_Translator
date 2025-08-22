@@ -1,86 +1,113 @@
-import io
-import tempfile
 import streamlit as st
+from streamlit_webrtc import webrtc_streamer, AudioProcessorBase
+from streamlit_webrtc import WebRtcMode
 import speech_recognition as sr
 from deep_translator import GoogleTranslator
 from gtts import gTTS
+import tempfile
+import queue
+import av
 
-# Simple, robust browser recorder
-from st_audiorec import st_audiorec
-
-# -----------------------------------
-# App setup
-# -----------------------------------
+# ------------------------------
+# Streamlit app config
+# ------------------------------
 st.set_page_config(page_title="Real-Time Translator", layout="centered")
 st.title("🎙️ Real-Time English ↔ Urdu Speech Translator")
 
+# Initialize session state
 if "conversation" not in st.session_state:
     st.session_state.conversation = []
 
-recognizer = sr.Recognizer()
+# Language direction selector
 mode = st.radio("Choose Translation Direction", ["English to Urdu", "Urdu to English"])
 
-# -----------------------------------
-# Helpers
-# -----------------------------------
-def translate_and_speak(original_text: str, direction: str):
-    if direction == "English to Urdu":
-        translated = GoogleTranslator(source="en", target="ur").translate(original_text)
-        tts_lang = "ur"
-    else:
-        translated = GoogleTranslator(source="ur", target="en").translate(original_text)
-        tts_lang = "en"
+# ------------------------------
+# 🎤 Audio Processor (WebRTC)
+# ------------------------------
+class AudioProcessor(AudioProcessorBase):
+    def __init__(self) -> None:
+        self.q = queue.Queue()
 
-    st.success(f"🗣 You said:\n**{original_text}**")
-    st.success(f"🌐 Translation:\n**{translated}**")
+    def recv_audio_frame(self, frame: av.AudioFrame) -> av.AudioFrame:
+        # Collect audio frames in a queue
+        audio = frame.to_ndarray()
+        self.q.put(audio)
+        return frame
 
-    tts = gTTS(translated, lang=tts_lang)
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as fp:
-        tts.save(fp.name)
-        st.audio(fp.name, format="audio/mp3")
-
-    st.session_state.conversation.append({
-        "type": "Voice",
-        "direction": direction,
-        "original": original_text,
-        "translated": translated
-    })
-
-# -----------------------------------
+# ------------------------------
 # 🎤 Voice Translation Section
-# -----------------------------------
+# ------------------------------
 st.subheader("🎤 Speak Now")
 
-st.caption("Click the mic, speak, then click again to stop.")
-wav_bytes = st_audiorec()  # returns WAV bytes (or None while idle)
 
-if wav_bytes is not None:
-    # Play back what was captured
-    st.audio(wav_bytes, format="audio/wav")
+webrtc_ctx = webrtc_streamer(
+    key="speech-translator",
+    mode=WebRtcMode.SENDONLY,
+    audio_processor_factory=AudioProcessor,
+    media_stream_constraints={"audio": True, "video": False},
+)
 
-    # Send to Google Speech
-    try:
-        with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
-            audio = recognizer.record(source)
 
-        if mode == "English to Urdu":
-            original = recognizer.recognize_google(audio, language="en-GB")
-        else:
-            # If accuracy is low, try "ur-PK"
-            # original = recognizer.recognize_google(audio, language="ur-PK")
-            original = recognizer.recognize_google(audio, language="ur")
+if st.button("Translate Speech"):
+    if not webrtc_ctx or not webrtc_ctx.audio_receiver:
+        st.warning("⚠️ Please allow microphone access and speak first.")
+    else:
+        try:
+            # Save audio from queue to file
+            audio_frames = []
+            while not webrtc_ctx.audio_receiver.frames.empty():
+                frame = webrtc_ctx.audio_receiver.frames.get()
+                audio_frames.append(frame.to_ndarray())
 
-        translate_and_speak(original, mode)
+            if len(audio_frames) == 0:
+                st.warning("⏳ No speech detected. Try again.")
+            else:
+                # Save temp audio file
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as fp:
+                    wav_file = fp.name
 
-    except sr.UnknownValueError:
-        st.error("❌ Could not understand speech. Try speaking closer to the mic.")
-    except Exception as e:
-        st.error(f"❗ Error: {e}")
+                # Use SpeechRecognition on the audio
+                recognizer = sr.Recognizer()
+                with sr.AudioFile(wav_file) as source:
+                    audio = recognizer.record(source)
 
-# -----------------------------------
+                    if mode == "English to Urdu":
+                        original = recognizer.recognize_google(audio, language='en-GB')
+                        translated = GoogleTranslator(source='en', target='ur').translate(original)
+                        tts_lang = 'ur'
+                    else:
+                        original = recognizer.recognize_google(audio, language='ur')
+                        translated = GoogleTranslator(source='ur', target='en').translate(original)
+                        tts_lang = 'en'
+
+                # Show results
+                st.success(f"🗣 You said:\n**{original}**")
+                st.success(f"🌐 Translation:\n**{translated}**")
+
+                # Play translated audio
+                tts = gTTS(translated, lang=tts_lang)
+                with tempfile.NamedTemporaryFile(delete=False, suffix='.mp3') as fp:
+                    tts.save(fp.name)
+                    st.audio(fp.name, format='audio/mp3')
+
+                # Save to history
+                st.session_state.conversation.append({
+                    "type": "Voice",
+                    "direction": mode,
+                    "original": original,
+                    "translated": translated
+                })
+
+        except sr.UnknownValueError:
+            st.error("❌ Could not understand speech.")
+        except Exception as e:
+            st.error(f"❗ Error: {e}")
+
+# ------------------------------
 # 📝 Text Translation Section
-# -----------------------------------
+# ------------------------------
 st.subheader("📝 Type or Paste Text")
+
 text_input = st.text_area("Enter sentence below:", "")
 
 if st.button("Translate Text"):
@@ -89,20 +116,22 @@ if st.button("Translate Text"):
     else:
         try:
             if mode == "English to Urdu":
-                translated = GoogleTranslator(source="en", target="ur").translate(text_input)
-                tts_lang = "ur"
+                translated = GoogleTranslator(source='en', target='ur').translate(text_input)
+                tts_lang = 'ur'
             else:
-                translated = GoogleTranslator(source="ur", target="en").translate(text_input)
-                tts_lang = "en"
+                translated = GoogleTranslator(source='ur', target='en').translate(text_input)
+                tts_lang = 'en'
 
             st.success(f"📝 Original:\n**{text_input}**")
             st.success(f"🌐 Translation:\n**{translated}**")
 
+            # Play audio
             tts = gTTS(translated, lang=tts_lang)
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as fp:
+            with tempfile.NamedTemporaryFile(delete=False, suffix='.mp3') as fp:
                 tts.save(fp.name)
-                st.audio(fp.name, format="audio/mp3")
+                st.audio(fp.name, format='audio/mp3')
 
+            # Save to history
             st.session_state.conversation.append({
                 "type": "Text",
                 "direction": mode,
@@ -113,9 +142,9 @@ if st.button("Translate Text"):
         except Exception as e:
             st.error(f"❗ Error: {e}")
 
-# -----------------------------------
-# 📜 Conversation History
-# -----------------------------------
+# ------------------------------
+# 📜 Conversation History Section
+# ------------------------------
 st.markdown("---")
 st.subheader("📜 Conversation History")
 
@@ -124,7 +153,12 @@ if st.button("🧹 Clear History"):
     st.info("History cleared.")
 
 for i, entry in enumerate(reversed(st.session_state.conversation), 1):
-    st.markdown(f"**{i}. [{entry.get('type','Unknown')}] {entry.get('direction','Unknown')}**")
-    st.markdown(f"- 🗣 Original: {entry.get('original','N/A')}")
-    st.markdown(f"- 🌐 Translated: {entry.get('translated','N/A')}")
+    entry_type = entry.get("type", "Unknown")
+    direction = entry.get("direction", "Unknown")
+    original = entry.get("original", "N/A")
+    translated = entry.get("translated", "N/A")
+
+    st.markdown(f"**{i}. [{entry_type}] {direction}**")
+    st.markdown(f"- 🗣 Original: {original}")
+    st.markdown(f"- 🌐 Translated: {translated}")
     st.markdown("---")
